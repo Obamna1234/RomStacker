@@ -125,8 +125,20 @@ fn migrate_in(config: &Path, local: &Path, cache: &Path) -> Vec<String> {
     let mut moved = 0;
     let mut left: Vec<PathBuf> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
+    let mut via: Vec<PathBuf> = Vec::new();
+    let roots = [old(config), old(local), old(cache)];
     let mut go = |from: PathBuf, to: PathBuf| {
-        // Real files and folders only (a link could point anywhere).
+        // Real files and folders only (a link could point anywhere) — and
+        // not through a linked folder on the way (RomCrate/kept as a link).
+        let via_link = from
+            .ancestors()
+            .skip(1)
+            .take_while(|a| !roots.iter().any(|r| r == a))
+            .any(|a| fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()));
+        if via_link {
+            via.push(from);
+            return;
+        }
         let Ok(m) = fs::symlink_metadata(&from) else {
             return;
         };
@@ -180,6 +192,12 @@ fn migrate_in(config: &Path, local: &Path, cache: &Path) -> Vec<String> {
         notes.push(format!(
             "Left {} where it was: a different file with that name is already in RomStacker's folder",
             l.display()
+        ));
+    }
+    for v in via {
+        notes.push(format!(
+            "Left {} as it is: it's inside a linked folder. Move it to RomStacker's folder yourself if you like",
+            v.display()
         ));
     }
     for f in failed {
@@ -560,6 +578,38 @@ mod tests {
         );
         assert!(local.join("RomCrate").exists(), "the link stays");
         assert!(notes.iter().any(|n| n.contains("link")), "{notes:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_folder_inside_romcrates_folder_is_not_followed() {
+        let t = tempfile::tempdir().unwrap();
+        let (config, local, other) = (
+            t.path().join("c"),
+            t.path().join("l"),
+            t.path().join("OTHER"),
+        );
+        fs::create_dir_all(other.join("import-history")).unwrap();
+        fs::write(other.join("import-history/1.jsonl"), "x").unwrap();
+        fs::create_dir_all(other.join("logs-elsewhere")).unwrap();
+        fs::write(other.join("logs-elsewhere/romcrate-1.log"), "log").unwrap();
+        fs::create_dir_all(local.join("RomCrate")).unwrap();
+        std::os::unix::fs::symlink(&other, local.join("RomCrate/kept")).unwrap();
+        std::os::unix::fs::symlink(other.join("logs-elsewhere"), local.join("RomCrate/logs"))
+            .unwrap();
+        let notes = migrate_in(&config, &local, &local);
+        assert!(
+            other.join("import-history/1.jsonl").exists(),
+            "stays where you linked it"
+        );
+        assert!(other.join("logs-elsewhere/romcrate-1.log").exists());
+        assert!(!local
+            .join("RomStacker/kept/import-history/1.jsonl")
+            .exists());
+        assert!(
+            notes.iter().any(|n| n.contains("linked folder")),
+            "{notes:?}"
+        );
     }
 
     #[test]

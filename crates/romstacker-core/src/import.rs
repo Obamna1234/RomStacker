@@ -3499,6 +3499,33 @@ mod tests {
         assert_eq!((r.copies_removed, r.kept.len()), (0, 2), "{r:?}");
         assert!(a.exists() && b.exists());
     }
+
+    #[test]
+    fn undo_keeps_an_unzipped_game_when_its_zip_was_swapped_for_another() {
+        let t = tempfile::tempdir().unwrap();
+        let (src, dest, log) = (
+            t.path().join("in"),
+            t.path().join("ROMs"),
+            t.path().join("log"),
+        );
+        let zip = src.join("ps2/A.zip");
+        make_zip(&zip, &[("A.iso", &fake_ps2_iso(1000))]);
+        let p = plan_of(&src, &dest, Mode::Copy);
+        let s = execute_logged(
+            &p,
+            &HashMap::new(),
+            &HashSet::new(),
+            &AtomicBool::new(false),
+            &|_| {},
+            Some(&log),
+        );
+        assert_eq!(s.imported, 1, "{s:?}");
+        // The user deletes that zip and puts a different game's zip in its place.
+        make_zip(&zip, &[("Other.iso", &fake_ps2_iso(5000))]);
+        let r = crate::importlog::undo(&log, &s.undo_id.unwrap()).unwrap();
+        assert_eq!((r.copies_removed, r.kept.len()), (0, 1), "{r:?}");
+        assert!(dest.join("ps2/A.iso").exists(), "the only copy stays");
+    }
     #[test]
     fn odd_sheets_never_break_the_preview() {
         assert_eq!(

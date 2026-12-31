@@ -366,9 +366,14 @@ fn put_back(op: &FileOp, r: &mut UndoResult) {
     } else if op.unzipped {
         // Unzipped from a zip that was kept: removed only while the zip is
         // still there (otherwise this would be the only copy).
-        if !op.from.exists() {
+        // The zip must still hold this very file (a different zip of the same
+        // name could have been put there since).
+        let crc = crate::import::file_crc(&op.to).ok();
+        let backed = crate::archive::entries(&op.from)
+            .is_some_and(|es| es.iter().any(|e| e.size == op.size && Some(e.crc) == crc));
+        if !backed {
             r.kept.push(format!(
-                "{}: the zip it was unzipped from ({}) is gone, so this is kept",
+                "{}: the zip it was unzipped from ({}) is gone or has changed, so this is kept",
                 op.to.display(),
                 op.from.display()
             ));

@@ -57,14 +57,20 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ github.sha }}
         run: |
-          for wf in ci.yml simulate.yml; do
-            ok=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$wf/runs?head_sha=$SHA&status=success&per_page=1" --jq '.total_count')
-            if [ "${ok:-0}" -lt 1 ]; then
-              echo "::error::$wf has not passed on $SHA. Run it on this commit and wait for it to pass before releasing."
-              exit 1
-            fi
-            echo "$wf passed on $SHA"
-          done
+          # Only runs started in this repository count: CI from a push, the
+          # simulation started by hand or on schedule (never a pull request's run).
+          passed() {  # workflow file, event
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$1/runs?head_sha=$SHA&status=success&event=$2&per_page=1" --jq '.total_count'
+          }
+          ci=$(passed ci.yml push)
+          sim=$(( $(passed simulate.yml workflow_dispatch) + $(passed simulate.yml schedule) ))
+          if [ "${ci:-0}" -lt 1 ]; then
+            echo "::error::CI (ci.yml, from a push) has not passed on $SHA. Wait for it to pass before releasing."; exit 1
+          fi
+          if [ "$sim" -lt 1 ]; then
+            echo "::error::The simulation (simulate.yml) has not passed on $SHA. Run it on this commit and wait for it to pass."; exit 1
+          fi
+          echo "ci.yml and simulate.yml passed on $SHA"
 
       - name: Work out version
         id: vars
@@ -143,6 +149,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+          # Build scripts of outside packages run below: keep the token out of .git/config.
+          persist-credentials: false
 
       - name: Linux build dependencies
         if: runner.os == 'Linux'
@@ -193,6 +201,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.tag }}
+          # Build scripts of outside packages run below: keep the token out of .git/config.
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ matrix.target }}
