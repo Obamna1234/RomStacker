@@ -43,6 +43,7 @@ jobs:
           ls -la "$RUNNER_TEMP/out"
           test -n "$(ls "$RUNNER_TEMP/out"/*.apk)"
       - name: Start an Android emulator
+        timeout-minutes: 20
         run: |
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
@@ -52,13 +53,18 @@ jobs:
           echo no | "$SDK/avdmanager" create avd -n test -k "system-images;android-34;google_apis;x86_64" --force
           nohup "$ANDROID_HOME/emulator/emulator" -avd test -no-window -no-audio -no-snapshot -gpu swiftshader_indirect > "$RUNNER_TEMP/out/emulator.log" 2>&1 &
           ADB="$ANDROID_HOME/platform-tools/adb"
-          "$ADB" wait-for-device
-          for i in $(seq 1 90); do
-            [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && break
+          ls -la /dev/kvm || true
+          booted=""
+          for i in $(seq 1 120); do
+            [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] && { booted=1; break; }
             sleep 5
           done
-          "$ADB" shell getprop ro.build.version.release
+          if [ -z "$booted" ]; then
+            echo "FAIL  the emulator didn't start. Its log:"; tail -60 "$RUNNER_TEMP/out/emulator.log"; exit 1
+          fi
+          echo "Android $("$ADB" shell getprop ro.build.version.release) is running" 
       - name: Install, start and check the app runs
+        timeout-minutes: 10
         run: |
           ADB="$ANDROID_HOME/platform-tools/adb"
           APK=$(ls "$RUNNER_TEMP"/out/*.apk | grep -iE 'x86_64|universal' | head -1)
