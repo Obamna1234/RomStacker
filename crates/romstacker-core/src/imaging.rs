@@ -374,6 +374,41 @@ pub fn save_bytes(bytes: &[u8], path: &Path) -> anyhow::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_picture_claiming_enormous_size_is_refused_before_decoding() {
+        let mut png = Vec::new();
+        image::RgbImage::new(8, 8)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // Rewrite the header to say 60000 x 60000 pixels (fixing its checksum).
+        png[16..20].copy_from_slice(&60000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&60000u32.to_be_bytes());
+        let crc = crc32fast::hash(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        assert!(looks_like_image(&png));
+        assert!(decode_validated(&png).is_err());
+    }
+
+    #[test]
+    fn programs_and_other_files_dressed_up_as_pictures_are_refused() {
+        // A Windows program, a script, an HTML page, a zip and a PDF.
+        for fake in [
+            &b"MZ\x90\x00\x03\x00\x00\x00\x04\x00\x00\x00\xff\xff"[..],
+            b"#!/bin/sh\nrm -rf ~\n",
+            b"<html><script>alert(1)</script>",
+            b"PK\x03\x04\x14\x00\x00\x00",
+            b"%PDF-1.7\n",
+            b"",
+        ] {
+            assert!(!looks_like_image(fake));
+            assert!(decode_validated(fake).is_err());
+        }
+        // A PNG header on garbage is still refused when decoding.
+        let mut bad = b"\x89PNG\r\n\x1a\n".to_vec();
+        bad.extend([0u8; 64]);
+        assert!(decode_validated(&bad).is_err());
+    }
+
     use super::*;
 
     fn png_bytes(w: u32, h: u32) -> Vec<u8> {

@@ -274,11 +274,27 @@ impl LaunchBox {
         }
         std::fs::create_dir_all(&self.dir)?;
         let url = Url::parse(DB_URL)?;
-        match self
+        // Downloaded next to the old copy, checked to really be a zip, and
+        // only then put in its place.
+        let fresh_path = path.with_extension("zip.new");
+        let got = match self
             .client
-            .download_to_file(&url, &path, MAX_DB_BYTES, progress)
+            .download_to_file(&url, &fresh_path, MAX_DB_BYTES, progress)
             .await
         {
+            Ok(()) if crate::archive::is_zip_file(&fresh_path) => {
+                std::fs::rename(&fresh_path, &path)
+                    .map_err(|e| crate::net::NetError::Transport(e.to_string()))
+            }
+            Ok(()) => {
+                let _ = std::fs::remove_file(&fresh_path);
+                Err(crate::net::NetError::Transport(
+                    "the LaunchBox download wasn't a zip file".into(),
+                ))
+            }
+            Err(e) => Err(e),
+        };
+        match got {
             Ok(()) => {
                 // Index files built from the old download are now stale.
                 let _ = std::fs::remove_dir_all(self.dir.join("platforms"));
@@ -302,7 +318,7 @@ impl LaunchBox {
             .path_segments()
             .and_then(|mut s| s.next_back())
             .unwrap_or("image");
-        let cache = self.dir.join("images").join(safe_component(name));
+        let cache = self.dir.join("images").join(image_cache_name(name)?);
         if let Ok(b) = std::fs::read(&cache) {
             if crate::imaging::looks_like_image(&b) {
                 return Ok(b);
@@ -594,8 +610,36 @@ fn handle_record(
     }
 }
 
+/// The cache file name for a LaunchBox image: the server's name, cleaned,
+/// and only with a picture extension (anything else is refused).
+fn image_cache_name(server_name: &str) -> anyhow::Result<String> {
+    let clean = safe_component(server_name);
+    let ext = std::path::Path::new(&clean)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    anyhow::ensure!(
+        matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"),
+        "not a picture file name"
+    );
+    Ok(clean)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn image_cache_names_are_pictures_only() {
+        assert_eq!(super::image_cache_name("abc-01.jpg").unwrap(), "abc-01.jpg");
+        assert!(super::image_cache_name("evil.exe").is_err());
+        assert!(super::image_cache_name("evil.png.bat").is_err());
+        assert!(super::image_cache_name("noext").is_err());
+        let n = super::image_cache_name("..\\..\\x.png").unwrap();
+        assert!(
+            !n.contains('/') && !n.contains('\\') && n.ends_with(".png"),
+            "{n}"
+        );
+    }
+
     use super::*;
     use std::io::Write;
 

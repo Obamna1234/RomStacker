@@ -1,10 +1,10 @@
 //! Sending games and artwork to an Android handheld over USB, using Android's
 //! own USB tool (`adb`, part of Google's "platform-tools").
 //!
-//! * RomStacker never ships adb. On first use it downloads platform-tools from
-//!   Google (dl.google.com) and checks the file against the SHA-1 checksum in
-//!   Google's own package list before unpacking it. An adb already installed on
-//!   the computer is used if there is one.
+//! * RomStacker never ships adb. On first use it downloads one fixed version of
+//!   platform-tools from Google (dl.google.com) and checks its size, SHA-256
+//!   and SHA-1 against the values written into RomStacker itself before
+//!   unpacking it. An adb already installed on the computer is used if there is one.
 //! * Nothing on the handheld is overwritten or deleted. Files already there
 //!   with the same size are skipped; a different file with the same name is
 //!   left alone and reported; an existing `metadata.pegasus.txt` is kept.
@@ -20,10 +20,59 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const REPO_XML: &str = "https://dl.google.com/android/repository/repository2-3.xml";
 const REPO_BASE: &str = "https://dl.google.com/android/repository/";
-/// Platform-tools is ~7–15 MB; refuse anything absurd.
-const MAX_TOOLS_ZIP: usize = 200 * 1024 * 1024;
+/// Unpacked, platform-tools is ~20–50 MB; refuse anything absurd.
+const MAX_TOOLS_UNPACKED: u64 = 300 * 1024 * 1024;
+const MAX_TOOLS_ENTRIES: usize = 2000;
+
+/// The platform-tools files RomStacker downloads, and what each must be.
+/// SHA-256 values as published by Homebrew (macOS, Linux) and Scoop
+/// (Windows); size and SHA-1 as in Google's own package list. The
+/// simulation test downloads each one on its system, so a wrong value fails
+/// the build. To move to a newer version, replace all three entries.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolsArchive {
+    pub host: &'static str,
+    pub url: &'static str,
+    pub size: u64,
+    pub sha256: &'static str,
+    pub sha1: &'static str,
+}
+pub const PLATFORM_TOOLS_VERSION: &str = "37.0.3";
+pub const PINNED_TOOLS: &[ToolsArchive] = &[
+    ToolsArchive {
+        host: "windows",
+        url: "platform-tools_r37.0.3-win.zip",
+        size: 8_188_601,
+        sha256: "89d108360a3bf2924d3bea837239edaccc22fd6ff5befd3787c4348a9fe4f09d",
+        sha1: "7fea85bc18d0480bc81d3603952d666f49496e5a",
+    },
+    ToolsArchive {
+        host: "macosx",
+        url: "platform-tools_r37.0.3-darwin.zip",
+        size: 16_597_626,
+        sha256: "df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6",
+        sha1: "d48920e2650321710b4d15d3acd9e277d59cd55b",
+    },
+    ToolsArchive {
+        host: "linux",
+        url: "platform-tools_r37.0.3-linux.zip",
+        size: 9_571_024,
+        sha256: "214548146cadb2ca3508143d8a1d4be4c59de5bb837253e3ede89ed74cf450d1",
+        sha1: "e1579b288a7ae4e9bc28dedec6a154d78b3c04ed",
+    },
+];
+
+/// The pinned archive for this computer.
+pub fn pinned_for(host: &str) -> Option<&'static ToolsArchive> {
+    PINNED_TOOLS.iter().find(|a| a.host == host)
+}
+
+/// Where the SHA-256 of RomStacker's own adb is kept: outside the downloaded
+/// folder, so a changed adb is noticed before it is run.
+fn tool_hash_file() -> PathBuf {
+    crate::datadir::keep_dir().join("tool-hashes.json")
+}
 /// Keep this much free on the handheld after copying.
 pub const SPACE_MARGIN: u64 = 200 * 1024 * 1024;
 /// Files bigger than this are checked with MD5 after copying (games); smaller
@@ -74,7 +123,7 @@ impl Adb {
             return Some((Adb { exe: p.into() }, "env"));
         }
         let own = tools_dir().join(exe_name());
-        if own.is_file() {
+        if own.is_file() && own_copy_unchanged(&own) {
             return Some((Adb { exe: own }, "romstacker"));
         }
         let path = std::env::var_os("PATH")?;
@@ -455,15 +504,11 @@ pub fn parse_volumes(text: &str) -> Vec<Volume> {
 // ---------------------------------------------------------------- download
 
 /// Download Google's platform-tools for this computer, check it against the
-/// checksum Google publishes, and unpack it into RomStacker's folder.
+/// values written into RomStacker, and unpack it into RomStacker's folder.
 pub async fn install(
     client: &SafeClient,
     progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
 ) -> anyhow::Result<PathBuf> {
-    let xml = client
-        .get(&url::Url::parse(REPO_XML)?, 20 * 1024 * 1024)
-        .await
-        .map_err(|e| anyhow::anyhow!("couldn't read Google's package list: {e}"))?;
     let host = if cfg!(windows) {
         "windows"
     } else if cfg!(target_os = "macos") {
@@ -471,77 +516,98 @@ pub async fn install(
     } else {
         "linux"
     };
-    let arch = find_platform_tools(&String::from_utf8_lossy(&xml), host).ok_or_else(|| {
-        anyhow::anyhow!("Google's package list has no platform-tools for this computer")
-    })?;
-    let url = url::Url::parse(REPO_BASE)?.join(&arch.url)?;
+    let arch = pinned_for(host)
+        .ok_or_else(|| anyhow::anyhow!("there's no platform-tools for this computer"))?;
+    let url = url::Url::parse(REPO_BASE)?.join(arch.url)?;
     let dir = tools_dir();
     let parent = dir.parent().unwrap_or(&dir).to_path_buf();
     fs::create_dir_all(&parent)?;
     let zip_path = parent.join("platform-tools.zip");
+    // Capped just above the expected size, while streaming.
     client
-        .download_to_file(&url, &zip_path, MAX_TOOLS_ZIP, progress)
+        .download_to_file(&url, &zip_path, arch.size as usize + 1, progress)
         .await
         .map_err(|e| anyhow::anyhow!("download failed: {e}"))?;
-    let got = sha1_file(&zip_path)?;
-    if got != arch.sha1.to_lowercase() || fs::metadata(&zip_path)?.len() != arch.size {
+    if let Err(e) = check_archive(&zip_path, arch) {
         let _ = fs::remove_file(&zip_path);
-        anyhow::bail!(
-            "the download doesn't match Google's checksum, so it wasn't used — try again"
-        );
+        return Err(e);
     }
     let zp = zip_path.clone();
     let parent2 = parent.clone();
-    tokio::task::spawn_blocking(move || unpack_tools(&zp, &parent2)).await??;
+    let unpacked = tokio::task::spawn_blocking(move || unpack_tools(&zp, &parent2)).await?;
     let _ = fs::remove_file(&zip_path);
+    unpacked?;
     let exe = dir.join(exe_name());
     anyhow::ensure!(exe.is_file(), "platform-tools unpacked but adb is missing");
+    remember_own_copy(&exe)?;
     Ok(exe)
 }
 
-#[derive(Debug, PartialEq)]
-pub struct ToolsArchive {
-    pub url: String,
-    pub sha1: String,
-    pub size: u64,
+/// Size, SHA-256 and SHA-1 must all be the pinned ones.
+fn check_archive(zip: &Path, arch: &ToolsArchive) -> anyhow::Result<()> {
+    let ok = fs::metadata(zip)?.len() == arch.size
+        && sha256_file(zip)? == arch.sha256
+        && sha1_file(zip)? == arch.sha1;
+    anyhow::ensure!(
+        ok,
+        "the download doesn't match the checksum RomStacker expects, so it wasn't used — try again"
+    );
+    Ok(())
 }
 
-/// The platform-tools archive for `host` ("windows", "macosx", "linux") from
-/// Google's repository2 XML.
-pub fn find_platform_tools(xml: &str, host: &str) -> Option<ToolsArchive> {
-    let doc = roxmltree::Document::parse(xml).ok()?;
-    let pkg = doc.descendants().find(|n| {
-        n.tag_name().name() == "remotePackage" && n.attribute("path") == Some("platform-tools")
-    })?;
-    pkg.descendants()
-        .filter(|n| n.tag_name().name() == "archive")
-        .find_map(|a| {
-            let text = |name: &str| {
-                a.descendants()
-                    .find(|n| n.tag_name().name() == name)
-                    .and_then(|n| n.text())
-                    .map(|t| t.trim().to_string())
-            };
-            let os = text("host-os");
-            if os.as_deref() != Some(host) {
-                return None;
+fn sha256_file(p: &Path) -> anyhow::Result<String> {
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    let mut f = File::open(p)?;
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+fn remember_own_copy(exe: &Path) -> anyhow::Result<()> {
+    let f = tool_hash_file();
+    if let Some(d) = f.parent() {
+        fs::create_dir_all(d)?;
+    }
+    let body = serde_json::json!({ "adb": sha256_file(exe)?, "version": PLATFORM_TOOLS_VERSION });
+    let tmp = f.with_extension("json.part");
+    fs::write(&tmp, serde_json::to_vec_pretty(&body)?)?;
+    fs::rename(&tmp, &f)?;
+    Ok(())
+}
+
+/// Is RomStacker's own adb still the file it unpacked? (Checked once per
+/// run of the app for each size and time; a changed or unknown copy is not
+/// used, and RomStacker offers to download it again.)
+fn own_copy_unchanged(exe: &Path) -> bool {
+    use std::sync::Mutex;
+    static SEEN: Mutex<Option<(u64, Option<std::time::SystemTime>, bool)>> = Mutex::new(None);
+    let Ok(m) = fs::metadata(exe) else {
+        return false;
+    };
+    let key = (m.len(), m.modified().ok());
+    if let Ok(g) = SEEN.lock() {
+        if let Some((len, t, ok)) = *g {
+            if (len, t) == key {
+                return ok;
             }
-            let complete = a
-                .descendants()
-                .find(|n| n.tag_name().name() == "complete")?;
-            let get = |name: &str| {
-                complete
-                    .children()
-                    .find(|n| n.tag_name().name() == name)
-                    .and_then(|n| n.text())
-                    .map(|t| t.trim().to_string())
-            };
-            Some(ToolsArchive {
-                url: get("url")?,
-                sha1: get("checksum")?,
-                size: get("size")?.parse().ok()?,
-            })
-        })
+        }
+    }
+    let want = fs::read(tool_hash_file())
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("adb").and_then(|h| h.as_str()).map(str::to_string));
+    let ok = want.is_some() && sha256_file(exe).ok() == want;
+    if let Ok(mut g) = SEEN.lock() {
+        *g = Some((key.0, key.1, ok));
+    }
+    ok
 }
 
 fn sha1_file(p: &Path) -> anyhow::Result<String> {
@@ -574,9 +640,28 @@ pub fn md5_file(p: &Path) -> anyhow::Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
-/// Unpack only `platform-tools/…` entries, refusing paths that escape.
+/// Unpack only `platform-tools/…` entries, refusing paths that escape,
+/// links, and anything far bigger than platform-tools ever is.
 fn unpack_tools(zip_path: &Path, into: &Path) -> anyhow::Result<()> {
     let mut ar = zip::ZipArchive::new(File::open(zip_path)?)?;
+    anyhow::ensure!(
+        ar.len() <= MAX_TOOLS_ENTRIES,
+        "platform-tools has too many files"
+    );
+    let mut total = 0u64;
+    for i in 0..ar.len() {
+        let e = ar.by_index_raw(i)?;
+        total = total.saturating_add(e.size());
+        anyhow::ensure!(
+            e.unix_mode().is_none_or(|m| m & 0o170000 != 0o120000),
+            "platform-tools contains a link"
+        );
+    }
+    anyhow::ensure!(
+        total <= MAX_TOOLS_UNPACKED,
+        "platform-tools unpacks too big"
+    );
+    let mut written = 0u64;
     for i in 0..ar.len() {
         let mut e = ar.by_index(i)?;
         let Some(rel) = e.enclosed_name() else {
@@ -594,7 +679,15 @@ fn unpack_tools(zip_path: &Path, into: &Path) -> anyhow::Result<()> {
             fs::create_dir_all(p)?;
         }
         let mut f = File::create(&out)?;
-        std::io::copy(&mut e, &mut f)?;
+        // Never more than the zip says, and never more than the cap overall.
+        let left = MAX_TOOLS_UNPACKED.saturating_sub(written);
+        let declared = e.size();
+        let n = std::io::copy(&mut (&mut e).take(declared.min(left) + 1), &mut f)?;
+        written += n;
+        anyhow::ensure!(
+            n <= declared && written <= MAX_TOOLS_UNPACKED,
+            "platform-tools unpacks too big"
+        );
         #[cfg(unix)]
         if let Some(mode) = e.unix_mode() {
             use std::os::unix::fs::PermissionsExt;
@@ -945,22 +1038,98 @@ mod tests {
     }
 
     #[test]
-    fn finds_platform_tools_in_googles_list() {
-        let xml = r#"<?xml version="1.0"?><sdk:sdk-repository xmlns:sdk="http://schemas.android.com/sdk/android/repo/repository2/03">
-<remotePackage path="build-tools;35.0.0"><archives><archive><complete><size>1</size><checksum type="sha1">aa</checksum><url>bt.zip</url></complete><host-os>windows</host-os></archive></archives></remotePackage>
-<remotePackage path="platform-tools"><revision><major>36</major></revision><archives>
-<archive><complete><size>6982025</size><checksum type="sha1">0123456789abcdef0123456789abcdef01234567</checksum><url>platform-tools_r36.0.0-win.zip</url></complete><host-os>windows</host-os></archive>
-<archive><complete><size>7111111</size><checksum type="sha1">fedcba9876543210fedcba9876543210fedcba98</checksum><url>platform-tools_r36.0.0-linux.zip</url></complete><host-os>linux</host-os></archive>
-</archives></remotePackage></sdk:sdk-repository>"#;
-        assert_eq!(
-            find_platform_tools(xml, "linux"),
-            Some(ToolsArchive {
-                url: "platform-tools_r36.0.0-linux.zip".into(),
-                sha1: "fedcba9876543210fedcba9876543210fedcba98".into(),
-                size: 7111111
-            })
+    fn every_system_has_one_pinned_platform_tools_file() {
+        for host in ["windows", "macosx", "linux"] {
+            let a = pinned_for(host).unwrap();
+            assert!(a.url.contains(PLATFORM_TOOLS_VERSION), "{a:?}");
+            assert_eq!(a.sha256.len(), 64);
+            assert_eq!(a.sha1.len(), 40);
+            assert!(a
+                .sha256
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+            assert!(!a.url.contains('/') && a.url.ends_with(".zip"));
+        }
+    }
+
+    #[test]
+    fn a_download_that_isnt_exactly_the_pinned_file_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("platform-tools.zip");
+        std::fs::write(&p, b"abc").unwrap();
+        let right = ToolsArchive {
+            host: "linux",
+            url: "x.zip",
+            size: 3,
+            sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            sha1: "a9993e364706816aba3e25717850c26c9cd0d89d",
+        };
+        assert!(check_archive(&p, &right).is_ok());
+        for wrong in [
+            ToolsArchive { size: 4, ..right },
+            ToolsArchive {
+                sha256: "00",
+                ..right
+            },
+            ToolsArchive {
+                sha1: "00",
+                ..right
+            },
+        ] {
+            assert!(check_archive(&p, &wrong).is_err(), "{wrong:?}");
+        }
+    }
+
+    fn tools_zip(entries: &[(&str, &[u8])], link: Option<&str>) -> (tempfile::TempDir, PathBuf) {
+        use std::io::Write;
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("pt.zip");
+        let mut w = zip::ZipWriter::new(File::create(&p).unwrap());
+        for (n, d) in entries {
+            w.start_file(*n, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            w.write_all(d).unwrap();
+        }
+        if let Some(l) = link {
+            w.add_symlink(l, "/etc/passwd", zip::write::SimpleFileOptions::default())
+                .unwrap();
+        }
+        w.finish().unwrap();
+        (t, p)
+    }
+
+    #[test]
+    fn hostile_platform_tools_zips_never_write_outside_or_unpack_forever() {
+        // Escaping names are skipped; only platform-tools/… is written.
+        let (t, z) = tools_zip(
+            &[
+                ("../../escape", b"x"),
+                ("platform-tools/../../escape2", b"x"),
+                ("other/adb", b"x"),
+                ("platform-tools/adb", b"ok"),
+            ],
+            None,
         );
-        assert_eq!(find_platform_tools(xml, "macosx"), None);
+        let into = t.path().join("tools");
+        fs::create_dir_all(&into).unwrap();
+        unpack_tools(&z, &into).unwrap();
+        assert_eq!(fs::read(into.join("platform-tools/adb")).unwrap(), b"ok");
+        assert!(!t.path().join("escape").exists() && !t.path().join("escape2").exists());
+        assert!(!into.join("other").exists());
+        // A link inside is refused.
+        let (t, z) = tools_zip(
+            &[("platform-tools/adb", b"ok")],
+            Some("platform-tools/evil"),
+        );
+        assert!(unpack_tools(&z, t.path()).is_err());
+        // Far too big when unpacked (a zip bomb): refused before writing.
+        let big = vec![0u8; (MAX_TOOLS_UNPACKED / 2 + 1) as usize];
+        let (t, z) = tools_zip(
+            &[("platform-tools/a", &big), ("platform-tools/b", &big)],
+            None,
+        );
+        assert!(unpack_tools(&z, t.path()).is_err());
+        assert!(!t.path().join("platform-tools/a").exists());
     }
 
     #[test]

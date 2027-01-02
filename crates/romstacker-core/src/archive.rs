@@ -242,6 +242,15 @@ pub fn human(b: u64) -> String {
     }
 }
 
+/// Does this file start like a zip archive? (Checked by content, not name.)
+pub fn is_zip_file(p: &Path) -> bool {
+    let mut head = [0u8; 4];
+    File::open(p)
+        .and_then(|mut f| f.read_exact(&mut head))
+        .is_ok()
+        && (head == *b"PK\x03\x04" || head == *b"PK\x05\x06")
+}
+
 /// One file inside a zipped disc game that will be unpacked into the library.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

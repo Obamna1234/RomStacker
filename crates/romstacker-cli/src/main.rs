@@ -146,7 +146,7 @@ fn main() -> anyhow::Result<()> {
                     let client = romstacker_core::net::SafeClient::new()?;
                     let exe = rt.block_on(adb::install(&client, &|_, _| {}))?;
                     println!(
-                        "Checksum matches Google's list. Installed: {}",
+                        "Checksum matches Google's list and RomStacker's pinned value. Installed: {}",
                         exe.display()
                     );
                 }

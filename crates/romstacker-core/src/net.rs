@@ -5,6 +5,9 @@
 //! * No cookies, no credentials, no tracking headers; a plain User-Agent.
 //! * Response bodies are size-capped while streaming, so a hostile or broken
 //!   server can't fill the disk or memory.
+//! * Names must resolve to public internet addresses: never this computer,
+//!   the local network or link-local addresses (checked for every connection,
+//!   after redirects too, and also when a proxy is used).
 
 use futures::StreamExt;
 use std::time::Duration;
@@ -24,8 +27,9 @@ pub const ALLOWED_HOSTS: &[&str] = &[
 /// ScreenScraper serves its API and media from several sub-domains.
 pub const ALLOWED_DOMAIN_SUFFIXES: &[&str] = &[".screenscraper.fr"];
 
-/// Largest image we accept (libretro art is typically 50 KB – 2 MB).
-pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+/// Largest image we accept (libretro art is typically 50 KB – 2 MB; the
+/// biggest LaunchBox fan art is ~10 MB).
+pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Largest video we accept.
 pub const MAX_VIDEO_BYTES: usize = 150 * 1024 * 1024;
 /// Largest manual we accept.
@@ -61,17 +65,164 @@ pub fn host_allowed(url: &Url) -> bool {
             .unwrap_or(false)
 }
 
+/// Is this an address on the public internet? (Not this computer, a local
+/// network, link-local, shared carrier space, multicast or reserved.)
+pub fn ip_is_public(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v) => {
+            let o = v.octets();
+            !(v.is_loopback()
+                || v.is_private()
+                || v.is_link_local()
+                || v.is_unspecified()
+                || v.is_broadcast()
+                || v.is_multicast()
+                || v.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64) // 100.64.0.0/10
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0) // 192.0.0.0/24
+                || (o[0] == 198 && (o[1] & 0xFE) == 18) // 198.18.0.0/15
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v) => {
+            if let Some(v4) = v.to_ipv4_mapped() {
+                return ip_is_public(IpAddr::V4(v4));
+            }
+            let seg = v.segments();
+            !(v.is_loopback()
+                || v.is_unspecified()
+                || v.is_multicast()
+                || (seg[0] & 0xFE00) == 0xFC00 // unique local fc00::/7
+                || (seg[0] & 0xFFC0) == 0xFE80 // link-local fe80::/10
+                || (seg[0] == 0x2001 && seg[1] == 0x0DB8) // documentation
+                || (seg[0] == 0x0064 && seg[1] == 0xFF9B) // NAT64 (wraps IPv4)
+                || seg[0] == 0x2002) // 6to4 (wraps IPv4)
+        }
+    }
+}
+
+/// Names of proxies set in the environment (these may be on the local
+/// network; the sites themselves are still checked, see `check_resolves_public`).
+fn proxy_hosts() -> Vec<String> {
+    [
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .filter_map(|k| std::env::var(k).ok())
+    .filter_map(|v| {
+        let v = if v.contains("://") {
+            v
+        } else {
+            format!("http://{v}")
+        };
+        Url::parse(&v)
+            .ok()?
+            .host_str()
+            .map(|h| h.to_ascii_lowercase())
+    })
+    .collect()
+}
+
+/// Resolves names for connections, keeping only public addresses.
+struct PublicOnly {
+    proxies: Vec<String>,
+}
+
+impl reqwest::dns::Resolve for PublicOnly {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_ascii_lowercase();
+        let is_proxy = self.proxies.contains(&host);
+        Box::pin(async move {
+            let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await?
+                .filter(|a| is_proxy || ip_is_public(a.ip()))
+                .collect();
+            if addrs.is_empty() {
+                return Err(format!("{host} doesn't lead to a public internet address").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+/// With a proxy, the proxy looks names up, not this computer — so check the
+/// site's name here too. Refuses names that lead to a local address.
+fn check_resolves_public(url: &Url) -> Result<(), NetError> {
+    use std::net::ToSocketAddrs;
+    let host = url.host_str().unwrap_or("");
+    let port = url.port_or_known_default().unwrap_or(443);
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| NetError::Transport(e.to_string()))?
+        .collect();
+    if addrs.is_empty() || addrs.iter().any(|a| !ip_is_public(a.ip())) {
+        return Err(NetError::HostNotAllowed(host.to_string()));
+    }
+    Ok(())
+}
+
+/// May a request (or a redirect) go to this URL?
+fn url_ok(url: &Url, proxied: bool) -> Result<(), NetError> {
+    if !host_allowed(url) {
+        return Err(NetError::HostNotAllowed(
+            url.host_str().unwrap_or("?").to_string(),
+        ));
+    }
+    if proxied {
+        check_resolves_public(url)?;
+    }
+    Ok(())
+}
+
+/// Was the declared size already over the cap?
+fn declared_too_big(len: Option<u64>, max: usize) -> bool {
+    len.is_some_and(|l| l > max as u64)
+}
+
+/// Read a body into memory, stopping as soon as it passes `max` bytes
+/// (whatever the server said its size was).
+async fn read_capped<S, E>(mut stream: S, max: usize) -> Result<Vec<u8>, NetError>
+where
+    S: futures::Stream<Item = Result<bytes::Bytes, E>> + Unpin,
+    E: Into<NetError>,
+{
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(Into::into)?;
+        if body.len() + chunk.len() > max {
+            return Err(NetError::TooLarge(max));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+impl From<reqwest::Error> for NetError {
+    fn from(e: reqwest::Error) -> Self {
+        transport(e)
+    }
+}
+
 #[derive(Clone)]
 pub struct SafeClient {
     client: reqwest::Client,
+    proxied: bool,
 }
 
 impl SafeClient {
     pub fn new() -> anyhow::Result<Self> {
-        let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let proxies = proxy_hosts();
+        let proxied = !proxies.is_empty();
+        let policy = reqwest::redirect::Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 attempt.error("too many redirects")
-            } else if host_allowed(attempt.url()) {
+            } else if url_ok(attempt.url(), proxied).is_ok() {
                 attempt.follow()
             } else {
                 attempt.stop()
@@ -80,6 +231,7 @@ impl SafeClient {
         let client = reqwest::Client::builder()
             .https_only(true)
             .redirect(policy)
+            .dns_resolver(std::sync::Arc::new(PublicOnly { proxies }))
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(90))
             .user_agent(concat!(
@@ -88,16 +240,12 @@ impl SafeClient {
                 " (+https://github.com/Obamna1234/RomStacker)"
             ))
             .build()?;
-        Ok(Self { client })
+        Ok(Self { client, proxied })
     }
 
     /// GET a URL and return the body, capped at `max` bytes. Retries transient failures.
     pub async fn get(&self, url: &Url, max: usize) -> Result<Vec<u8>, NetError> {
-        if !host_allowed(url) {
-            return Err(NetError::HostNotAllowed(
-                url.host_str().unwrap_or("?").to_string(),
-            ));
-        }
+        url_ok(url, self.proxied)?;
         let mut last = NetError::Transport("no attempt".into());
         for attempt in 0..3u32 {
             if attempt > 0 {
@@ -120,11 +268,7 @@ impl SafeClient {
             .send()
             .await
             .map_err(transport)?;
-        if !host_allowed(resp.url()) {
-            return Err(NetError::HostNotAllowed(
-                resp.url().host_str().unwrap_or("?").to_string(),
-            ));
-        }
+        url_ok(resp.url(), self.proxied)?;
         let status = resp.status().as_u16();
         match status {
             200 => {}
@@ -133,21 +277,10 @@ impl SafeClient {
             403 if url.host_str() == Some("api.github.com") => return Err(NetError::RateLimited),
             s => return Err(NetError::Status(s)),
         }
-        if let Some(len) = resp.content_length() {
-            if len as usize > max {
-                return Err(NetError::TooLarge(max));
-            }
+        if declared_too_big(resp.content_length(), max) {
+            return Err(NetError::TooLarge(max));
         }
-        let mut body = Vec::new();
-        let mut stream = resp.bytes_stream();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(transport)?;
-            if body.len() + chunk.len() > max {
-                return Err(NetError::TooLarge(max));
-            }
-            body.extend_from_slice(&chunk);
-        }
-        Ok(body)
+        read_capped(resp.bytes_stream(), max).await
     }
 }
 
@@ -162,11 +295,7 @@ impl SafeClient {
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<(), NetError> {
         use tokio::io::AsyncWriteExt;
-        if !host_allowed(url) {
-            return Err(NetError::HostNotAllowed(
-                url.host_str().unwrap_or("?").to_string(),
-            ));
-        }
+        url_ok(url, self.proxied)?;
         let resp = self
             .client
             .get(url.clone())
@@ -174,11 +303,7 @@ impl SafeClient {
             .send()
             .await
             .map_err(transport)?;
-        if !host_allowed(resp.url()) {
-            return Err(NetError::HostNotAllowed(
-                resp.url().host_str().unwrap_or("?").to_string(),
-            ));
-        }
+        url_ok(resp.url(), self.proxied)?;
         match resp.status().as_u16() {
             200 => {}
             404 | 410 => return Err(NetError::NotFound),
@@ -186,7 +311,7 @@ impl SafeClient {
             s => return Err(NetError::Status(s)),
         }
         let total = resp.content_length();
-        if total.map(|t| t as usize > max).unwrap_or(false) {
+        if declared_too_big(total, max) {
             return Err(NetError::TooLarge(max));
         }
         let part = dest.with_extension("part");
@@ -276,6 +401,83 @@ mod tests {
         if let Err(e) = c.get_once(&url, 10).await {
             assert!(!e.to_string().contains("SECRET"), "{e}");
         }
+    }
+
+    #[test]
+    fn local_and_private_addresses_are_never_public() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.9",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "100.64.0.1",
+            "255.255.255.255",
+            "224.0.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "::ffff:127.0.0.1",
+            "::ffff:192.168.0.1",
+            "2002:c0a8:101::1",
+            "64:ff9b::a00:1",
+        ] {
+            assert!(!ip_is_public(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["1.1.1.1", "140.82.112.3", "2606:4700::1111"] {
+            assert!(ip_is_public(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_leading_to_this_computer_is_refused() {
+        use reqwest::dns::Resolve;
+        let r = PublicOnly { proxies: vec![] };
+        let name: reqwest::dns::Name = "localhost".parse().unwrap();
+        assert!(r.resolve(name).await.is_err(), "localhost must not resolve");
+        // A proxy named in the settings may be local; only the proxy itself.
+        let r = PublicOnly {
+            proxies: vec!["localhost".into()],
+        };
+        assert!(r.resolve("localhost".parse().unwrap()).await.is_ok());
+        // With a proxy, the site's own name is checked here too.
+        assert!(check_resolves_public(&Url::parse("https://localhost/").unwrap()).is_err());
+    }
+
+    #[test]
+    fn redirects_to_local_addresses_files_or_other_schemes_are_refused() {
+        for u in [
+            "https://127.0.0.1/x",
+            "https://[::1]/x",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://192.168.1.1/",
+            "http://raw.githubusercontent.com/a",
+            "file:///etc/passwd",
+            "ftp://raw.githubusercontent.com/a",
+        ] {
+            assert!(url_ok(&Url::parse(u).unwrap(), false).is_err(), "{u}");
+            assert!(url_ok(&Url::parse(u).unwrap(), true).is_err(), "{u}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_endless_or_oversized_response_stops_at_the_cap() {
+        // Endless: 1 KB chunks forever.
+        let endless =
+            futures::stream::repeat_with(|| Ok::<_, NetError>(bytes::Bytes::from(vec![0u8; 1024])));
+        match read_capped(endless, 64 * 1024).await {
+            Err(NetError::TooLarge(_)) => {}
+            r => panic!("{r:?}"),
+        }
+        // A huge declared size is refused before reading anything.
+        assert!(declared_too_big(Some(u64::MAX), MAX_IMAGE_BYTES));
+        assert!(!declared_too_big(None, MAX_IMAGE_BYTES));
+        assert!(!declared_too_big(Some(10), MAX_IMAGE_BYTES));
+        // A body just at the cap is fine.
+        let ok = futures::stream::iter(vec![Ok::<_, NetError>(bytes::Bytes::from(vec![1u8; 10]))]);
+        assert_eq!(read_capped(ok, 10).await.unwrap().len(), 10);
     }
 
     #[test]
