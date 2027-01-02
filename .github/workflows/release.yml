@@ -38,6 +38,7 @@ jobs:
       contents: write
     outputs:
       tag: ${{ steps.vars.outputs.tag }}
+      sha: ${{ steps.built.outputs.sha }}
       release_id: ${{ steps.release.outputs.id }}
       channel: ${{ steps.vars.outputs.channel }}
     steps:
@@ -135,6 +136,10 @@ jobs:
           # The token is used for this one push only (it isn't kept in .git/config).
           git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/main" "refs/tags/v$V"
 
+      - name: The exact commit to build
+        id: built
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
       - name: Create draft release
         id: release
         env:
@@ -165,7 +170,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          # The commit checked above, not whatever the tag name points to later.
+          ref: ${{ needs.prepare.outputs.sha }}
           # Build scripts of outside packages run below: keep the token out of .git/config.
           persist-credentials: false
 
@@ -215,7 +221,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          # The commit checked above, not whatever the tag name points to later.
+          ref: ${{ needs.prepare.outputs.sha }}
           # Build scripts of outside packages run below: keep the token out of .git/config.
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
