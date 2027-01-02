@@ -93,9 +93,13 @@ fn exe_name() -> &'static str {
 
 /// Where RomStacker keeps its own copy of platform-tools.
 pub fn tools_dir() -> PathBuf {
-    crate::datadir::cache_dir()
-        .join("tools")
+    tools_root()
+        .join(PLATFORM_TOOLS_VERSION)
         .join("platform-tools")
+}
+
+fn tools_root() -> PathBuf {
+    crate::datadir::cache_dir().join("tools")
 }
 
 #[derive(Debug, Clone)]
@@ -519,10 +523,9 @@ pub async fn install(
     let arch = pinned_for(host)
         .ok_or_else(|| anyhow::anyhow!("there's no platform-tools for this computer"))?;
     let url = url::Url::parse(REPO_BASE)?.join(arch.url)?;
-    let dir = tools_dir();
-    let parent = dir.parent().unwrap_or(&dir).to_path_buf();
-    fs::create_dir_all(&parent)?;
-    let zip_path = parent.join("platform-tools.zip");
+    let root = tools_root();
+    fs::create_dir_all(&root)?;
+    let zip_path = root.join("platform-tools.zip");
     // Capped just above the expected size, while streaming.
     client
         .download_to_file(&url, &zip_path, arch.size as usize + 1, progress)
@@ -532,13 +535,37 @@ pub async fn install(
         let _ = fs::remove_file(&zip_path);
         return Err(e);
     }
+    // Unpacked into a fresh folder of its own (an older copy may still be in
+    // use, e.g. by a running adb on Windows), and only used once complete.
+    let ver_dir = root.join(PLATFORM_TOOLS_VERSION);
+    let part = root.join(format!("{PLATFORM_TOOLS_VERSION}.part"));
+    let _ = fs::remove_dir_all(&part);
+    fs::create_dir_all(&part)?;
     let zp = zip_path.clone();
-    let parent2 = parent.clone();
-    let unpacked = tokio::task::spawn_blocking(move || unpack_tools(&zp, &parent2)).await?;
+    let part2 = part.clone();
+    let unpacked = tokio::task::spawn_blocking(move || unpack_tools(&zp, &part2)).await?;
     let _ = fs::remove_file(&zip_path);
-    unpacked?;
-    let exe = dir.join(exe_name());
-    anyhow::ensure!(exe.is_file(), "platform-tools unpacked but adb is missing");
+    if let Err(e) = unpacked {
+        let _ = fs::remove_dir_all(&part);
+        return Err(e);
+    }
+    anyhow::ensure!(
+        part.join("platform-tools").join(exe_name()).is_file(),
+        "platform-tools unpacked but adb is missing"
+    );
+    if ver_dir.exists() {
+        // A broken earlier copy of this version (it wasn't accepted).
+        fs::remove_dir_all(&ver_dir).map_err(|e| {
+            anyhow::anyhow!(
+                "couldn't replace the earlier USB tool ({e}) — restart the computer and try again"
+            )
+        })?;
+    }
+    fs::rename(&part, &ver_dir)?;
+    let exe = tools_dir().join(exe_name());
+    // Older RomStacker versions kept it in tools/platform-tools: removed if
+    // nothing is using it (otherwise simply left there, never run again).
+    let _ = fs::remove_dir_all(root.join("platform-tools"));
     remember_own_copy(&exe)?;
     Ok(exe)
 }
@@ -570,8 +597,21 @@ fn sha256_file(p: &Path) -> anyhow::Result<String> {
     Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Does `exe` have the SHA-256 recorded in `hash_file`?
+fn copy_matches(exe: &Path, hash_file: &Path) -> bool {
+    let want = fs::read(hash_file)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v.get("adb").and_then(|h| h.as_str()).map(str::to_string));
+    want.is_some() && sha256_file(exe).ok() == want
+}
+
 fn remember_own_copy(exe: &Path) -> anyhow::Result<()> {
-    let f = tool_hash_file();
+    remember_copy_in(exe, &tool_hash_file())
+}
+
+fn remember_copy_in(exe: &Path, f: &Path) -> anyhow::Result<()> {
+    let f = f.to_path_buf();
     if let Some(d) = f.parent() {
         fs::create_dir_all(d)?;
     }
@@ -599,11 +639,7 @@ fn own_copy_unchanged(exe: &Path) -> bool {
             }
         }
     }
-    let want = fs::read(tool_hash_file())
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.get("adb").and_then(|h| h.as_str()).map(str::to_string));
-    let ok = want.is_some() && sha256_file(exe).ok() == want;
+    let ok = copy_matches(exe, &tool_hash_file());
     if let Ok(mut g) = SEEN.lock() {
         *g = Some((key.0, key.1, ok));
     }
@@ -1078,6 +1114,18 @@ mod tests {
         ] {
             assert!(check_archive(&p, &wrong).is_err(), "{wrong:?}");
         }
+    }
+
+    #[test]
+    fn a_changed_or_unrecorded_adb_is_not_used() {
+        let t = tempfile::tempdir().unwrap();
+        let (exe, rec) = (t.path().join("adb"), t.path().join("kept/tool-hashes.json"));
+        fs::write(&exe, b"the adb that was unpacked").unwrap();
+        assert!(!copy_matches(&exe, &rec), "no record yet");
+        remember_copy_in(&exe, &rec).unwrap();
+        assert!(copy_matches(&exe, &rec));
+        fs::write(&exe, b"something else put in its place").unwrap();
+        assert!(!copy_matches(&exe, &rec));
     }
 
     fn tools_zip(entries: &[(&str, &[u8])], link: Option<&str>) -> (tempfile::TempDir, PathBuf) {

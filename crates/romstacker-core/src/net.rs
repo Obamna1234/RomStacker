@@ -53,7 +53,18 @@ pub enum NetError {
     Transport(String),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// One extra allowed site, for tests only.
+    static TEST_EXTRA_HOST: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
 pub fn host_allowed(url: &Url) -> bool {
+    #[cfg(test)]
+    if url.scheme() == "https" && TEST_EXTRA_HOST.with(|h| h.borrow().as_deref() == url.host_str())
+    {
+        return true;
+    }
     url.scheme() == "https"
         && url
             .host_str()
@@ -95,10 +106,23 @@ pub fn ip_is_public(ip: std::net::IpAddr) -> bool {
                 || v.is_multicast()
                 || (seg[0] & 0xFE00) == 0xFC00 // unique local fc00::/7
                 || (seg[0] & 0xFFC0) == 0xFE80 // link-local fe80::/10
-                || (seg[0] == 0x2001 && seg[1] == 0x0DB8) // documentation
-                || (seg[0] == 0x0064 && seg[1] == 0xFF9B) // NAT64 (wraps IPv4)
-                || seg[0] == 0x2002) // 6to4 (wraps IPv4)
+                || (seg[0] == 0x2001 && seg[1] == 0x0DB8)) // documentation
+                && embedded_v4(&v).is_none_or(|v4| ip_is_public(IpAddr::V4(v4)))
         }
+    }
+}
+
+/// The IPv4 address inside a NAT64 (64:ff9b::/96) or 6to4 (2002::/16)
+/// address: those are judged by the IPv4 address they carry.
+fn embedded_v4(v: &std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let o = v.octets();
+    let seg = v.segments();
+    if seg[0] == 0x0064 && seg[1] == 0xFF9B && seg[2..6] == [0, 0, 0, 0] {
+        Some(std::net::Ipv4Addr::new(o[12], o[13], o[14], o[15]))
+    } else if seg[0] == 0x2002 {
+        Some(std::net::Ipv4Addr::new(o[2], o[3], o[4], o[5]))
+    } else {
+        None
     }
 }
 
@@ -152,17 +176,17 @@ impl reqwest::dns::Resolve for PublicOnly {
 }
 
 /// With a proxy, the proxy looks names up, not this computer — so check the
-/// site's name here too. Refuses names that lead to a local address.
+/// site's name here too: refused if it leads to a local address. (Some
+/// networks can only look names up through the proxy; a failed lookup here
+/// is left to the proxy and the list of allowed sites.)
 fn check_resolves_public(url: &Url) -> Result<(), NetError> {
     use std::net::ToSocketAddrs;
     let host = url.host_str().unwrap_or("");
     let port = url.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<_> = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| NetError::Transport(e.to_string()))?
-        .collect();
-    if addrs.is_empty() || addrs.iter().any(|a| !ip_is_public(a.ip())) {
-        return Err(NetError::HostNotAllowed(host.to_string()));
+    if let Ok(addrs) = (host, port).to_socket_addrs() {
+        if addrs.into_iter().any(|a| !ip_is_public(a.ip())) {
+            return Err(NetError::HostNotAllowed(host.to_string()));
+        }
     }
     Ok(())
 }
@@ -216,6 +240,14 @@ pub struct SafeClient {
 }
 
 impl SafeClient {
+    /// `url_ok`, with any name lookup off the async threads.
+    async fn url_ok_async(&self, url: &Url) -> Result<(), NetError> {
+        let (u, p) = (url.clone(), self.proxied);
+        tokio::task::spawn_blocking(move || url_ok(&u, p))
+            .await
+            .map_err(|e| NetError::Transport(e.to_string()))?
+    }
+
     pub fn new() -> anyhow::Result<Self> {
         let proxies = proxy_hosts();
         let proxied = !proxies.is_empty();
@@ -245,7 +277,7 @@ impl SafeClient {
 
     /// GET a URL and return the body, capped at `max` bytes. Retries transient failures.
     pub async fn get(&self, url: &Url, max: usize) -> Result<Vec<u8>, NetError> {
-        url_ok(url, self.proxied)?;
+        self.url_ok_async(url).await?;
         let mut last = NetError::Transport("no attempt".into());
         for attempt in 0..3u32 {
             if attempt > 0 {
@@ -295,7 +327,7 @@ impl SafeClient {
         progress: &(dyn Fn(u64, Option<u64>) + Send + Sync),
     ) -> Result<(), NetError> {
         use tokio::io::AsyncWriteExt;
-        url_ok(url, self.proxied)?;
+        self.url_ok_async(url).await?;
         let resp = self
             .client
             .get(url.clone())
@@ -423,10 +455,18 @@ mod tests {
             "::ffff:192.168.0.1",
             "2002:c0a8:101::1",
             "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
         ] {
             assert!(!ip_is_public(ip.parse().unwrap()), "{ip}");
         }
-        for ip in ["1.1.1.1", "140.82.112.3", "2606:4700::1111"] {
+        // NAT64 / 6to4 forms of public addresses (IPv6-only networks) are fine.
+        for ip in [
+            "1.1.1.1",
+            "140.82.112.3",
+            "2606:4700::1111",
+            "64:ff9b::8c52:7003",
+            "2002:8c52:7003::1",
+        ] {
             assert!(ip_is_public(ip.parse().unwrap()), "{ip}");
         }
     }
@@ -444,6 +484,26 @@ mod tests {
         assert!(r.resolve("localhost".parse().unwrap()).await.is_ok());
         // With a proxy, the site's own name is checked here too.
         assert!(check_resolves_public(&Url::parse("https://localhost/").unwrap()).is_err());
+    }
+
+    #[tokio::test]
+    async fn the_real_client_refuses_a_name_that_leads_to_this_computer() {
+        // "localhost" is allowed as a site only in this test, so the address
+        // check (not the list of sites) is what must stop it.
+        TEST_EXTRA_HOST.with(|h| *h.borrow_mut() = Some("localhost".into()));
+        let c = SafeClient::new().unwrap();
+        let u = Url::parse("https://localhost:9/x").unwrap();
+        let direct = c.get_once(&u, 10).await;
+        let pre = url_ok(&u, true);
+        TEST_EXTRA_HOST.with(|h| *h.borrow_mut() = None);
+        // With a proxy set, our own pre-check must refuse it.
+        assert!(matches!(pre, Err(NetError::HostNotAllowed(_))), "{pre:?}");
+        if !c.proxied {
+            match direct {
+                Err(NetError::Transport(m)) if m.contains("public internet address") => {}
+                other => panic!("must be refused by the address check: {other:?}"),
+            }
+        }
     }
 
     #[test]

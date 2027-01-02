@@ -447,6 +447,21 @@ pub fn unpack_entries(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_real_zips_count_as_zips() {
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("Metadata.zip");
+        for (body, ok) in [
+            (&b"<html>Service unavailable</html>"[..], false),
+            (b"MZ\x90\x00", false),
+            (b"", false),
+            (b"PK\x03\x04rest", true),
+        ] {
+            std::fs::write(&p, body).unwrap();
+            assert_eq!(is_zip_file(&p), ok, "{body:?}");
+        }
+    }
+
     use super::*;
     use zip::write::SimpleFileOptions;
 
