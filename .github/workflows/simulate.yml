@@ -83,6 +83,7 @@ jobs:
           $B usb-tool status  2>&1 | tee -a "$RUNNER_TEMP/sim/out/7-usb-tool.log"
           grep -q "Checksum matches Google's list" "$RUNNER_TEMP/sim/out/7-usb-tool.log"
           grep -q "Android Debug Bridge version" "$RUNNER_TEMP/sim/out/7-usb-tool.log"
+          grep -q "Found (romstacker)" "$RUNNER_TEMP/sim/out/7-usb-tool.log"
 
       - name: Import & sort like a user
         if: always()
