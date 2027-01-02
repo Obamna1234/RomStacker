@@ -23,6 +23,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Linux build dependencies
         if: runner.os == 'Linux'
@@ -43,7 +45,7 @@ jobs:
 
       - name: Frontend
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npm run build
 
       - name: Formatting
@@ -61,6 +63,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -80,6 +84,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
@@ -91,3 +97,31 @@ jobs:
         run: |
           cargo install cargo-audit --locked
           cargo audit
+
+  workflow-check:
+    name: Workflow security check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: zizmor (pinned version and file hash)
+        run: |
+          echo "zizmor==1.34.0 --hash=sha256:e571bfa5d8d97da8c5979bd03a8748a3abb9a3aab029bb9e7411572e49537e10" > "$RUNNER_TEMP/req.txt"
+          python3 -m pip install --user --no-deps --require-hashes -r "$RUNNER_TEMP/req.txt"
+          ~/.local/bin/zizmor --offline --config .github/zizmor.yml .github/workflows/
+
+  leak-check:
+    name: Leaked-secret check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: gitleaks (pinned version, checked by Go's checksum database)
+        run: |
+          GOBIN="$RUNNER_TEMP/bin" go install github.com/zricethezav/gitleaks/v8@v8.28.0
+          # --redact: a finding is reported by file and line, never printed.
+          "$RUNNER_TEMP/bin/gitleaks" git --redact --no-banner --exit-code 1 .
+

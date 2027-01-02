@@ -38,6 +38,7 @@ jobs:
       contents: write
     outputs:
       tag: ${{ steps.vars.outputs.tag }}
+      sha: ${{ steps.built.outputs.sha }}
       release_id: ${{ steps.release.outputs.id }}
       channel: ${{ steps.vars.outputs.channel }}
     steps:
@@ -51,6 +52,17 @@ jobs:
           esac
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Gate — a tag only releases a commit that is on main
+        if: startsWith(github.ref, 'refs/tags/')
+        run: |
+          git fetch --no-tags origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::The tagged commit is not on main, so it isn't released."; exit 1
+          fi
 
       - name: Gate — CI and the simulation passed on this exact commit
         env:
@@ -111,6 +123,7 @@ jobs:
         shell: bash
         env:
           V: ${{ steps.vars.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           sed -i -E "0,/^version = \".*\"/s//version = \"$V\"/" Cargo.toml
           jq --arg v "$V" '.version = $v' package.json > p.tmp && mv p.tmp package.json
@@ -120,7 +133,12 @@ jobs:
           git add Cargo.toml package.json src-tauri/tauri.conf.json
           git commit -m "Release v$V" || echo "version already set"
           git tag "v$V"
-          git push origin HEAD "v$V"
+          # The token is used for this one push only (it isn't kept in .git/config).
+          git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/main" "refs/tags/v$V"
+
+      - name: The exact commit to build
+        id: built
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Create draft release
         id: release
@@ -152,7 +170,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          # The commit checked above, not whatever the tag name points to later.
+          ref: ${{ needs.prepare.outputs.sha }}
           # Build scripts of outside packages run below: keep the token out of .git/config.
           persist-credentials: false
 
@@ -165,20 +184,18 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
+          package-manager-cache: false
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: ${{ runner.os == 'macOS' && 'aarch64-apple-darwin,x86_64-apple-darwin' || '' }}
 
 
-      - run: npm ci
+      - run: npm ci --ignore-scripts
 
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # RomStacker's own ScreenScraper developer registration (optional).
-          SS_DEVID: ${{ secrets.SS_DEVID }}
-          SS_DEVPASSWORD: ${{ secrets.SS_DEVPASSWORD }}
         with:
           releaseId: ${{ needs.prepare.outputs.release_id }}
           args: ${{ matrix.args }}
@@ -204,7 +221,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ needs.prepare.outputs.tag }}
+          # The commit checked above, not whatever the tag name points to later.
+          ref: ${{ needs.prepare.outputs.sha }}
           # Build scripts of outside packages run below: keep the token out of .git/config.
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
@@ -214,9 +232,6 @@ jobs:
         if: contains(matrix.target, 'musl')
         run: sudo apt-get update && sudo apt-get install -y musl-tools
       - name: Build
-        env:
-          SS_DEVID: ${{ secrets.SS_DEVID }}
-          SS_DEVPASSWORD: ${{ secrets.SS_DEVPASSWORD }}
         run: cargo build --release -p romstacker-cli --target ${{ matrix.target }}
       - name: Upload
         shell: bash
@@ -235,7 +250,7 @@ jobs:
       contents: write
     runs-on: ubuntu-latest
     steps:
-      - name: Add checksums and publish
+      - name: Add checksums (the release stays a draft)
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
@@ -246,9 +261,11 @@ jobs:
           gh release download "$TAG"
           sha256sum * > SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber
+          # It stays a draft: the owner checks it and presses "Publish release".
           if [ "$CHANNEL" = "beta" ]; then
-            # A pre-release: testers can get it, the stable download stays as it is.
-            gh release edit "$TAG" --draft=false --prerelease --latest=false
+            # Marked as a pre-release: testers get it, the stable download stays as it is.
+            gh release edit "$TAG" --prerelease --latest=false
           else
-            gh release edit "$TAG" --draft=false --latest
+            gh release edit "$TAG" --prerelease=false
           fi
+          echo "Draft ready: $GITHUB_SERVER_URL/$GH_REPO/releases - check it, then press Publish release." >> "$GITHUB_STEP_SUMMARY"

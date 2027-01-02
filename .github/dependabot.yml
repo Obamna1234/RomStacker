@@ -3,11 +3,17 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule: { interval: monthly }
+    # Wait a week after a new version comes out (most bad releases are pulled by then).
+    cooldown: { default-days: 7 }
     groups: { rust: { patterns: ["*"] } }
   - package-ecosystem: npm
     directory: /
     schedule: { interval: monthly }
+    # Wait a week after a new version comes out (most bad releases are pulled by then).
+    cooldown: { default-days: 7 }
     groups: { npm: { patterns: ["*"] } }
   - package-ecosystem: github-actions
     directory: /
     schedule: { interval: monthly }
+    # Wait a week after a new version comes out (most bad releases are pulled by then).
+    cooldown: { default-days: 7 }

@@ -29,6 +29,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build CLI
@@ -81,6 +83,7 @@ jobs:
           $B usb-tool status  2>&1 | tee -a "$RUNNER_TEMP/sim/out/7-usb-tool.log"
           grep -q "Checksum matches Google's list" "$RUNNER_TEMP/sim/out/7-usb-tool.log"
           grep -q "Android Debug Bridge version" "$RUNNER_TEMP/sim/out/7-usb-tool.log"
+          grep -q "Found (romstacker)" "$RUNNER_TEMP/sim/out/7-usb-tool.log"
 
       - name: Import & sort like a user
         if: always()
@@ -133,6 +136,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build CLI
@@ -214,6 +219,8 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           targets: x86_64-unknown-linux-musl
@@ -243,6 +250,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Linux dependencies
         if: runner.os == 'Linux'
         run: |
@@ -256,7 +265,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build app
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npx tauri build --no-bundle
       - name: Make test collection
         run: |
@@ -345,6 +354,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
@@ -388,7 +399,7 @@ jobs:
       - name: Build this version's installer
         shell: bash
         run: |
-          npm ci
+          npm ci --ignore-scripts
           npx tauri build --bundles nsis --config '{"version":"0.99.0"}'
       - name: Install it, start it, and check everything of the user's came across
         shell: pwsh
@@ -453,6 +464,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 20
@@ -505,7 +518,7 @@ jobs:
       - name: Build this version and install it
         run: |
           set -e
-          npm ci
+          npm ci --ignore-scripts
           if [ "$RUNNER_OS" = Linux ]; then
             npx tauri build --bundles deb --config '{"version":"0.99.0"}'
             sudo apt-get install -y -q ./target/release/bundle/deb/*.deb
