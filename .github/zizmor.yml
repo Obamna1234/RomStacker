@@ -1,0 +1,9 @@
+# Settings for the workflow security check (zizmor, run in ci.yml).
+rules:
+  cache-poisoning:
+    # Test runs keep build caches so they stay fast. The release workflow
+    # never restores a cache, so nothing cached can reach a release.
+    ignore:
+      - ci.yml
+      - simulate.yml
+      - android.yml
