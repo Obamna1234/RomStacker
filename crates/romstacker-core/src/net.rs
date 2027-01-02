@@ -106,7 +106,8 @@ pub fn ip_is_public(ip: std::net::IpAddr) -> bool {
                 || v.is_multicast()
                 || (seg[0] & 0xFE00) == 0xFC00 // unique local fc00::/7
                 || (seg[0] & 0xFFC0) == 0xFE80 // link-local fe80::/10
-                || (seg[0] == 0x2001 && seg[1] == 0x0DB8)) // documentation
+                || (seg[0] == 0x2001 && seg[1] == 0x0DB8) // documentation
+                || (seg[0] == 0x0064 && seg[1] == 0xFF9B && seg[2] == 0x0001)) // local-use NAT64
                 && embedded_v4(&v).is_none_or(|v4| ip_is_public(IpAddr::V4(v4)))
         }
     }
@@ -456,6 +457,7 @@ mod tests {
             "2002:c0a8:101::1",
             "64:ff9b::a00:1",
             "64:ff9b::7f00:1",
+            "64:ff9b:1::8c52:7003",
         ] {
             assert!(!ip_is_public(ip.parse().unwrap()), "{ip}");
         }
